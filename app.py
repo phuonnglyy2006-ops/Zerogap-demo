@@ -1,6 +1,9 @@
+import ipaddress
 import json
 import os
 import re
+import time
+from urllib.parse import urlparse
 import streamlit as st
 
 try:
@@ -61,7 +64,7 @@ LEGAL_KB = {
     },
 }
 
-# Khung 10 tiêu chí theo tài liệu "Chỉnh sửa bộ tiêu chí" (trọng số & ngưỡng là TẠM TÍNH cho Alpha, chờ chốt dòng 10)
+# Khung 10 tiêu chí (trọng số & ngưỡng là TẠM TÍNH cho Alpha, chờ chốt dòng 10)
 CRITERIA = {
     "TC1": {"ten": "Ngôn ngữ mơ hồ, tuyệt đối hóa hoặc sai thuật ngữ", "nhom": {"A", "B", "C", "D"}, "trong_so": 1},
     "TC2": {"ten": "Phạm vi tuyên bố rộng hơn phạm vi chứng minh", "nhom": {"A", "B", "C", "D"}, "trong_so": 1},
@@ -85,14 +88,14 @@ CARBON_PHRASES = (
     "năng lượng tái tạo", "kiểm kê", "phát triển xanh", "bền vững",
     "thân thiện môi trường", "xanh 100%",
 )
-CARBON_WORD_REGEX = re.compile(r"\b(?:knk|rec|i-rec|ccp|icvcm|ndc)\b", re.IGNORECASE)
+CARBON_WORD_REGEX = re.compile(r"\b(?:knk|rec|i-rec|irec|ccp|icvcm|ndc)\b", re.IGNORECASE)
 
 OFFSET_PHRASES = (
     "tín chỉ", "bù trừ", "bù đắp", "offset", "verra", "gold standard",
     "quỹ", "trồng rừng", "trồng cây", "phục hồi rừng", "hấp thụ",
     "chứng chỉ năng lượng tái tạo", "điều 6",
 )
-OFFSET_WORD_REGEX = re.compile(r"\b(?:rec|i-rec|ccp|icvcm)\b", re.IGNORECASE)
+OFFSET_WORD_REGEX = re.compile(r"\b(?:rec|i-rec|irec|ccp|icvcm)\b", re.IGNORECASE)
 
 ABSOLUTE_LANGUAGE_PHRASES = (
     "100%", "hoàn toàn không phát thải", "không gây tác động", "tuyệt đối",
@@ -155,8 +158,26 @@ def check_api_key_status(value: str) -> tuple[bool, str]:
     return True, "Đã cấu hình"
 
 
+def detect_single_url(text: str) -> tuple[bool, str, str]:
+    """Nhận diện xem đầu vào có phải 1 đường link công khai hợp lệ không."""
+    cleaned = text.strip()
+    if not re.fullmatch(r"https?://\S+", cleaned, flags=re.IGNORECASE):
+        return False, "", ""
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    if not host or "." not in host or host in {"localhost"}:
+        return True, "", "Đường link không phải trang web công khai hợp lệ (URL Context không đọc localhost/mạng nội bộ)."
+    try:
+        ip_obj = ipaddress.ip_address(host)
+        if not ip_obj.is_global:
+            return True, "", "URL Context không hỗ trợ địa chỉ IP nội bộ hoặc cục bộ."
+    except ValueError:
+        pass
+    return True, cleaned, ""
+
+
 def python_prefilter(text: str) -> dict:
-    """Bước 1 (Python thuần): lọc trước, bắt tín hiệu định lượng và tín chỉ."""
+    """Bước lọc bằng Python thuần: bắt tín hiệu năm, số lượng, tín chỉ/IREC và PR chung chung."""
     cleaned = " ".join(text.split())
     lower = cleaned.lower()
 
@@ -201,14 +222,11 @@ def python_prefilter(text: str) -> dict:
     }
 
 
-def build_alpha_prompt(claim_text: str, signals: dict) -> str:
+def _shared_rubric_rules() -> str:
     kb_lines = "\n".join(
         f'- "{code}": {info["ten"]} ({info["pham_vi"]})' for code, info in LEGAL_KB.items()
     )
-    return f"""Bạn là trợ lý phân tích tuyên bố carbon của doanh nghiệp tại Việt Nam (hệ thống ZeroGap – Bản Alpha dòng 9).
-Chỉ trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không kèm markdown, không thêm lời dẫn ngoài JSON).
-
-CÁCH PHÂN LOẠI (chọn đúng 1 giá trị cho "nhom"):
+    return f"""CÁCH PHÂN LOẠI (chọn đúng 1 giá trị cho "nhom"):
 - "A": Đạt trung hòa carbon / đạt Net Zero / tuyên bố đã đạt trạng thái không phát thải.
 - "B": Mục tiêu trong tương lai (cam kết Net Zero / trung hòa / giảm phát thải ở năm tương lai).
 - "C": Tuyên bố liên quan đến đóng góp khí hậu / tài trợ dự án / trồng cây / quỹ / tín chỉ carbon.
@@ -218,24 +236,31 @@ CÁCH PHÂN LOẠI (chọn đúng 1 giá trị cho "nhom"):
 QUY TẮC CHẤM 10 TIÊU CHÍ (chỉ dùng giá trị: "0", "1", "2", "U", "NA"):
 - "0": Đạt/minh bạch tốt theo tiêu chí.
 - "1": Có một phần thông tin nhưng còn thiếu hoặc chưa rõ.
-- "2": Có dấu hiệu rủi ro rõ rệt / vi phạm tiêu chí ngay trong tuyên bố.
-- "U": Chưa đủ bằng chứng trong đoạn văn ngắn để kết luận (cần mở báo cáo gốc kiểm tra).
+- "2": Có dấu hiệu rủi ro rõ rệt / vi phạm tiêu chí ngay trong tuyên bố hoặc bài báo.
+- "U": Chưa đủ bằng chứng trong văn bản để kết luận (cần mở báo cáo gốc kiểm tra).
 - "NA": Không áp dụng cho nhóm tuyên bố này.
 
 Lưu ý tách trùng lặp (bắt buộc tuân thủ):
 - TC1 (A,B,C,D): Ngôn ngữ mơ hồ, tuyệt đối hóa hoặc dùng sai thuật ngữ carbon.
 - TC2 (A,B,C,D): Phạm vi tuyên bố rộng hơn phạm vi được chứng minh.
 - TC3 (A,C): CHỈ xét câu chữ có cho người đọc biết trung hòa nhờ bù đắp ngoài chuỗi giá trị hay không. Không chấm lẫn cơ cấu số liệu.
-- TC4 (A,C,D): Chỉ chấm khi có nhắc tín chỉ, bù trừ, quỹ, trồng cây hoặc REC (loại B ghi NA). Đủ 5 thông tin truy xuất = 0; thiếu mã/bằng chứng hủy = 1; không nêu gì = 2.
-- TC5 (A,C,D): Chất lượng tín chỉ (CCP của ICVCM, Điều 6). Chỉ chấm khi có nhắc tín chỉ/bù trừ/quỹ/trồng cây/REC. Nếu TC4 = "2" thì TC5 ghi "NA" để tránh trừ hai lần.
+- TC4 (A,C,D): Chỉ chấm khi có nhắc tín chỉ, bù trừ, quỹ, trồng cây hoặc REC/I-REC/IREC (loại B ghi NA). Đủ 5 thông tin truy xuất = 0; thiếu mã/bằng chứng hủy = 1; không nêu gì = 2.
+- TC5 (A,C,D): Chất lượng tín chỉ (CCP của ICVCM, Điều 6). Chỉ chấm khi có nhắc tín chỉ/bù trừ/quỹ/trồng cây/REC/I-REC/IREC. Nếu TC4 = "2" thì TC5 ghi "NA" để tránh trừ hai lần.
 - TC6 (A,B,C,D): Dữ liệu kiểm kê KNK (CO₂e, năm kiểm kê, Scope 1/2/3, ranh giới, phương pháp).
 - TC7 (A,B,C,D): Xác nhận, thẩm định hoặc kiểm chứng độc lập.
 - TC8 (A,D): CHỈ xét cơ cấu trong 1 kỳ (tự giảm thực tế bao nhiêu vs bù đắp bao nhiêu).
 - TC9 (B): Lộ trình khả thi cho mục tiêu tương lai (năm cơ sở, mốc trung gian, biện pháp, nguồn lực, theo dõi).
-- TC10 (A,D): CHỈ chấm khi câu có số liệu phát thải từ 2 năm trở lên; nếu không thì ghi "NA".
+- TC10 (A,D): CHỈ chấm khi có số liệu phát thải thực tế từ 2 năm trở lên; nếu không thì ghi "NA".
 
 DANH MỤC CĂN CỨ ĐƯỢC PHÉP TRÍCH (chỉ chọn mã có trong danh sách dưới đây, KHÔNG tự bịa điều luật khác):
-{kb_lines}
+{kb_lines}"""
+
+
+def build_text_prompt(claim_text: str, signals: dict) -> str:
+    return f"""Bạn là trợ lý phân tích tuyên bố carbon của doanh nghiệp tại Việt Nam (hệ thống ZeroGap – Bản Alpha dòng 9).
+Chỉ trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không kèm markdown, không thêm lời dẫn ngoài JSON).
+
+{_shared_rubric_rules()}
 
 Tín hiệu Python đã lọc trước: {json.dumps(signals, ensure_ascii=False)}
 
@@ -264,6 +289,48 @@ Câu tuyên bố cần kiểm tra:
 """
 
 
+def build_url_prompt(url: str) -> str:
+    return f"""Bạn là trợ lý phân tích tuyên bố carbon của doanh nghiệp tại Việt Nam (hệ thống ZeroGap – Bản Alpha dòng 9).
+Hãy dùng công cụ `url_context` để đọc nội dung bài báo tại đường link sau:
+{url}
+
+NHIỆM VỤ:
+1. Nếu KHÔNG truy cập được nội dung bài báo (bị chặn, thu phí, yêu cầu đăng nhập, trang trống hoặc lỗi), đặt `"doc_duoc_link": false`, nêu lý do vào `"ghi_chu_doc_link"`, và KHÔNG tự suy đoán hay bịa nội dung.
+2. Nếu đọc được bài báo, đặt `"doc_duoc_link": true`:
+   - Trích nguyên văn 1–3 câu tuyên bố carbon quan trọng nhất của doanh nghiệp vào `"tuyen_bo_trich_xuat"`.
+   - Tóm tắt ngắn các số liệu/chi tiết bổ trợ trong bài (Scope, I-REC/IREC, tín chỉ, năm cơ sở, đơn vị kiểm chứng...) vào `"ngu_canh_bai_bao"`.
+   - Phân loại và chấm 10 tiêu chí dựa trên toàn bộ thông tin có trong bài báo.
+
+Chỉ trả về DUY NHẤT 1 đối tượng JSON hợp lệ (không kèm markdown, không thêm lời dẫn ngoài JSON).
+
+{_shared_rubric_rules()}
+
+CẤU TRÚC JSON BẮT BUỘC:
+{{
+  "doc_duoc_link": true,
+  "ghi_chu_doc_link": "mô tả ngắn nguồn bài đọc được hoặc lý do không đọc được",
+  "tuyen_bo_trich_xuat": "nguyên văn 1-3 câu tuyên bố carbon chính trong bài",
+  "ngu_canh_bai_bao": "tóm tắt các dữ liệu bổ trợ trong bài (phạm vi, số liệu, năm, chứng chỉ, kiểm chứng)",
+  "nhom": "A|B|C|D|NA",
+  "ly_do_phan_loai": "1-2 câu ngắn gọn",
+  "tieu_chi": {{
+    "TC1": {{"muc": "0|1|2|U|NA", "bang_chung": "trích ngắn nguyên văn từ bài báo hoặc ghi không có", "ly_do": "ngắn gọn"}},
+    "TC2": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC3": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC4": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC5": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC6": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC7": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC8": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC9": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}},
+    "TC10": {{"muc": "0|1|2|U|NA", "bang_chung": "...", "ly_do": "..."}}
+  }},
+  "ma_can_cu": ["chọn tối đa 4 mã từ danh mục trên"],
+  "can_kiem_chung_them": ["2-4 ý cần kiểm chứng tiếp trong báo cáo gốc"]
+}}
+"""
+
+
 def parse_llm_json(raw_text: str) -> dict:
     text = raw_text.strip()
     if text.startswith("```"):
@@ -278,8 +345,78 @@ def parse_llm_json(raw_text: str) -> dict:
         return json.loads(match.group(0))
 
 
+def _extract_interaction_text_and_url_meta(interaction) -> tuple[str, list[str]]:
+    text = (getattr(interaction, "output_text", None) or "").strip()
+    url_notes = []
+    steps = getattr(interaction, "steps", None) or []
+    for step in steps:
+        step_type = getattr(step, "type", None)
+        if not text and step_type == "model_output":
+            parts = []
+            for block in getattr(step, "content", None) or []:
+                if getattr(block, "type", None) == "text" and getattr(block, "text", None):
+                    parts.append(block.text)
+            text = "\n".join(parts).strip()
+        elif step_type == "url_context_result":
+            raw_results = getattr(step, "result", None) or []
+            if not isinstance(raw_results, (list, tuple)):
+                raw_results = [raw_results]
+            for item in raw_results:
+                if isinstance(item, dict):
+                    u = item.get("url") or item.get("retrieved_url") or ""
+                    s = item.get("status") or item.get("url_retrieval_status") or ""
+                else:
+                    u = getattr(item, "url", None) or getattr(item, "retrieved_url", None) or ""
+                    s = getattr(item, "status", None) or getattr(item, "url_retrieval_status", None) or ""
+                if u or s:
+                    url_notes.append(f"{u} → {s}".strip(" →"))
+    return text, url_notes
+
+
+def call_gemini_alpha(api_key: str, model_name: str, prompt: str, use_url_context: bool = False) -> tuple[str, list[str]]:
+    """Gọi Gemini bằng Interactions API (có hỗ trợ URL Context và tự thử lại khi gặp lỗi 503)."""
+    client = genai.Client(api_key=api_key)
+    for attempt in range(3):
+        try:
+            if hasattr(client, "interactions"):
+                kwargs = {
+                    "model": model_name,
+                    "input": prompt,
+                    "response_format": {
+                        "type": "text",
+                        "mime_type": "application/json",
+                    },
+                    "store": False,
+                }
+                if use_url_context:
+                    kwargs["tools"] = [{"type": "url_context"}]
+                interaction = client.interactions.create(**kwargs)
+                return _extract_interaction_text_and_url_meta(interaction)
+
+            if use_url_context:
+                raise RuntimeError(
+                    "Phiên bản thư viện `google-genai` hiện tại quá cũ, chưa có Interactions API để đọc link. "
+                    "Hãy cập nhật file `requirements.txt` thành `google-genai>=2.3.0` rồi Reboot app."
+                )
+            kwargs = {"model": model_name, "contents": prompt}
+            if types is not None:
+                kwargs["config"] = types.GenerateContentConfig(
+                    temperature=0.0,
+                    response_mime_type="application/json",
+                )
+            response = client.models.generate_content(**kwargs)
+            return (getattr(response, "text", None) or "").strip(), []
+        except Exception as e:
+            err = str(e).lower()
+            is_temp_503 = "503" in err or "unavailable" in err or "high demand" in err
+            if is_temp_503 and attempt < 2:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+
+
 def apply_rules_and_score(ai_data: dict, signals: dict) -> dict:
-    """Bước 3 (Python): áp quy tắc NA/khử trùng lặp và tự cộng điểm (không để AI tự cộng)."""
+    """Áp quy tắc NA/khử trùng lặp và tự cộng điểm bằng Python (không để AI tự cộng)."""
     nhom = str(ai_data.get("nhom", "NA")).strip().upper()
     if nhom not in {"A", "B", "C", "D", "NA"}:
         nhom = "NA"
@@ -292,7 +429,8 @@ def apply_rules_and_score(ai_data: dict, signals: dict) -> dict:
     so_u = 0
     so_cham_duoc = 0
 
-    tc4_muc_raw = str(raw_tc.get("TC4", {}).get("muc", "NA")).strip().upper()
+    tc4_entry = raw_tc.get("TC4")
+    tc4_muc_raw = str(tc4_entry.get("muc", "NA")).strip().upper() if isinstance(tc4_entry, dict) else "NA"
     mentions_offset = bool(signals.get("nhac_den_tin_chi_bu_tru"))
 
     for code, meta in CRITERIA.items():
@@ -310,7 +448,7 @@ def apply_rules_and_score(ai_data: dict, signals: dict) -> dict:
             muc = "NA"
         elif code in {"TC4", "TC5"} and not mentions_offset:
             if muc != "NA":
-                ghi_chu_py = "Python chuyển NA (không nhắc tín chỉ/bù trừ/quỹ/trồng cây/REC)"
+                ghi_chu_py = "Python chuyển NA (không nhắc tín chỉ/bù trừ/quỹ/trồng cây/REC/IREC)"
             muc = "NA"
         elif code == "TC5" and tc4_muc_raw == "2":
             if muc != "NA":
@@ -358,7 +496,6 @@ def apply_rules_and_score(ai_data: dict, signals: dict) -> dict:
         else:
             xep_muc = "Cảnh báo CAO (tạm tính)"
 
-    # Chỉ giữ lại mã căn cứ có thật trong LEGAL_KB (chặn AI bịa điều luật)
     valid_refs = []
     seen = set()
     for ref in ai_data.get("ma_can_cu", []) if isinstance(ai_data.get("ma_can_cu"), list) else []:
@@ -383,16 +520,67 @@ def apply_rules_and_score(ai_data: dict, signals: dict) -> dict:
     }
 
 
-def call_gemini_alpha(api_key: str, model_name: str, prompt: str) -> str:
-    client = genai.Client(api_key=api_key)
-    kwargs = {"model": model_name, "contents": prompt}
-    if types is not None:
-        kwargs["config"] = types.GenerateContentConfig(
-            temperature=0.0,
-            response_mime_type="application/json",
-        )
-    response = client.models.generate_content(**kwargs)
-    return (getattr(response, "text", None) or "").strip()
+def render_result(result: dict, url_notes: list[str] | None = None, extracted_claim: str = "", article_ctx: str = ""):
+    if url_notes:
+        with st.expander("Trạng thái đọc link (URL Context)", expanded=False):
+            for note in url_notes:
+                st.write(f"- {note}")
+    if extracted_claim:
+        st.markdown("### Tuyên bố chính trích từ bài báo")
+        st.info(extracted_claim)
+        if article_ctx:
+            st.caption(f"**Bối cảnh/số liệu bổ trợ đọc được từ bài:** {article_ctx}")
+
+    st.markdown("### Phân loại & cảnh báo (tính bởi Python)")
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Nhóm", result["nhom"])
+    c2.metric(
+        "Điểm rủi ro",
+        "—" if result["ty_le_phan_tram"] is None else f"{result['diem_dat']}/{result['diem_toi_da']}",
+    )
+    c3.metric(
+        "Tỷ lệ",
+        "—" if result["ty_le_phan_tram"] is None else f"{result['ty_le_phan_tram']}%",
+    )
+    c4.metric("Số tiêu chí U / NA", f"{result['so_u']} U · {result['so_na']} NA")
+
+    st.write(f"**Mức cảnh báo:** {result['xep_muc']}")
+    st.write(f"**Lý do phân loại:** {result['ly_do_phan_loai']}")
+
+    st.markdown("### Chi tiết 10 tiêu chí")
+    st.dataframe(result["bang_tieu_chi"], hide_index=True)
+
+    st.markdown("### Căn cứ pháp lý / chuẩn mực liên quan")
+    if result["can_cu"]:
+        for ref in result["can_cu"]:
+            st.markdown(f"- **{ref['ten']}**: {ref['pham_vi']} *({ref['trang_thai']})*")
+    else:
+        st.write("Chưa có căn cứ phù hợp trong danh mục tạm thời — cần nhóm Pháp lý bổ sung toàn văn.")
+
+    if result["can_kiem_chung_them"]:
+        st.markdown("### Thông tin cần kiểm chứng thêm")
+        for item in result["can_kiem_chung_them"]:
+            st.markdown(f"- {item}")
+
+    st.warning(
+        "Đây là kết quả **cảnh báo sơ bộ** của Bản Alpha (dòng 9), không phải kết luận pháp lý. "
+        "Nhóm Pháp lý Việt Nam cần đối chiếu tay 100% trích dẫn (dòng 14) và chốt công thức/ngưỡng điểm chính thức (dòng 10)."
+    )
+    with st.expander("Xem JSON thô (dùng lưu nhật ký thử nghiệm dòng 11 & 13)"):
+        st.json(result)
+
+
+def show_api_error(err_msg: str, model_name: str):
+    st.error(f"Gọi API chưa thành công: {err_msg}")
+    err_lower = err_msg.lower()
+    if "401" in err_lower or "403" in err_lower or "api_key_invalid" in err_lower or "api key" in err_lower:
+        st.info("Gợi ý: Kiểm tra lại khoá `GEMINI_API_KEY` trong Secrets (đúng khoá mới còn hiệu lực, không dư dấu cách) rồi **Reboot app**.")
+    elif "404" in err_lower or "not found" in err_lower:
+        st.info(f"Gợi ý: Mã model `{model_name}` có thể chưa đúng với tài khoản hiện tại.")
+    elif "503" in err_lower or "unavailable" in err_lower or "high demand" in err_lower:
+        st.info(f"Gợi ý: Model `{model_name}` đang quá tải tạm thời trên máy chủ Google (đã tự thử lại 3 lần). Chờ vài phút thử lại hoặc đổi tạm `GEMINI_MODEL` trong Secrets sang mã model khác đang có trong Google AI Studio.")
+    elif "429" in err_lower or "quota" in err_lower or "rate" in err_lower:
+        st.info("Gợi ý: Có thể đã chạm hạn mức lượt gọi API. Chờ khoảng 1 phút rồi thử lại.")
 
 
 # --- GIAO DIỆN STREAMLIT ---
@@ -405,7 +593,7 @@ key_ready, key_status_msg = check_api_key_status(api_key)
 
 st.title("ZeroGap – Bản Alpha kiểm chứng tuyên bố carbon")
 st.caption(
-    "Quy trình dòng 9: Python lọc trước → Gemini AI phân loại & chấm 10 tiêu chí → Python tính điểm & đối chiếu căn cứ. "
+    "Hỗ trợ cả **dán câu tuyên bố** và **dán 1 link bài báo công khai** (qua URL Context của Gemini). "
     "Không yêu cầu tài khoản hay dữ liệu cá nhân."
 )
 
@@ -430,39 +618,31 @@ with st.sidebar:
         "cần nhóm chốt chính thức ở dòng 10."
     )
 
-with st.expander("Câu tuyên bố mẫu để thử nhanh"):
+with st.expander("Mẫu để thử nhanh (câu tuyên bố hoặc link)"):
     st.markdown(
-        "- *Saint-Gobain đặt mục tiêu trung hòa carbon (Net Zero) vào năm 2050, hiện có 11 nhà máy ở Việt Nam.*\n"
+        "- *https://vnexpress.net/doanh-nghiep-phap-so-huu-6-nha-may-zero-carbon-o-viet-nam-5098471.html*\n"
         "- *Cà phê X đạt trung hòa carbon nhờ mua 5.000 tín chỉ Verra.*\n"
-        "- *Năm 2025, nhà máy đã giảm 15% lượng phát thải CO₂e trên mỗi đơn vị sản phẩm so với năm cơ sở 2022.*\n"
+        "- *Saint-Gobain đặt mục tiêu trung hòa carbon (Net Zero) vào năm 2050, hiện có 11 nhà máy ở Việt Nam.*\n"
         "- *Chúng tôi luôn đồng hành cùng hành trình phát triển xanh và bền vững vì tương lai.*"
     )
 
-claim = st.text_area(
-    "Nhập 1 câu tuyên bố carbon của doanh nghiệp:",
+raw_input = st.text_area(
+    "Nhập 1 câu tuyên bố carbon HOẶC dán 1 link bài báo công khai (`https://...`):",
     height=130,
-    placeholder="Ví dụ: Cà phê X đạt trung hòa carbon nhờ mua 5.000 tín chỉ Verra.",
+    placeholder="Ví dụ: https://vnexpress.net/... hoặc dán trực tiếp đoạn tuyên bố của doanh nghiệp.",
 )
 force_ai = st.checkbox(
-    "Vẫn gửi AI kiểm tra dù bộ lọc Python nhận diện là PR chung chung / ngoài chủ đề carbon",
+    "Vẫn gửi AI kiểm tra dù bộ lọc Python nhận diện là PR chung chung / ngoài chủ đề carbon (chỉ áp dụng khi dán văn bản)",
     value=False,
 )
 
 if st.button("Kiểm tra theo quy trình Alpha", type="primary"):
-    prefilter = python_prefilter(claim)
-    if not prefilter["hop_le"]:
-        st.warning(prefilter["ly_do_chan"])
-    else:
-        st.markdown("### Bước 1 — Kết quả lọc trước bằng Python")
-        with st.expander("Xem tín hiệu Python bóc tách được", expanded=False):
-            st.json(prefilter["tin_hieu"])
+    is_url, valid_url, url_err = detect_single_url(raw_input)
 
-        if prefilter["can_chan_na"] and not force_ai:
-            st.info(
-                f"**Phân loại nhanh: NA** — {prefilter['ly_do_chan_na']} "
-                "Hệ thống dừng tại bước Python để tiết kiệm lượt gọi AI. "
-                "Nếu vẫn muốn AI kiểm tra sâu, tích ô phía trên nút **Kiểm tra**."
-            )
+    if is_url:
+        st.caption("Chế độ tự nhận diện: **Đọc link bài báo (URL Context)**")
+        if url_err:
+            st.warning(url_err)
         elif genai is None:
             st.error("Thiếu thư viện `google-genai`. Kiểm tra lại file `requirements.txt`.")
         elif not key_ready:
@@ -471,63 +651,70 @@ if st.button("Kiểm tra theo quy trình Alpha", type="primary"):
                 "Vào **Manage app → ⋮ → Settings → Secrets**, dán khoá thật vào dòng `GEMINI_API_KEY` rồi bấm **Save changes** và **Reboot app**."
             )
         else:
-            with st.spinner("Đang gọi AI chấm 10 tiêu chí và đối chiếu căn cứ..."):
+            with st.spinner("Đang đọc bài báo qua URL Context, trích tuyên bố và chấm 10 tiêu chí..."):
                 try:
-                    raw_text = call_gemini_alpha(
+                    raw_text, url_notes = call_gemini_alpha(
                         api_key=api_key,
                         model_name=model_name,
-                        prompt=build_alpha_prompt(claim.strip(), prefilter["tin_hieu"]),
+                        prompt=build_url_prompt(valid_url),
+                        use_url_context=True,
                     )
                     if not raw_text:
                         st.warning("AI đã phản hồi nhưng không có nội dung văn bản. Bạn thử bấm lại.")
                     else:
                         ai_data = parse_llm_json(raw_text)
-                        result = apply_rules_and_score(ai_data, prefilter["tin_hieu"])
-
-                        st.markdown("### Bước 2 — Phân loại & cảnh báo (tính bởi Python)")
-                        c1, c2, c3, c4 = st.columns(4)
-                        c1.metric("Nhóm", result["nhom"])
-                        c2.metric(
-                            "Điểm rủi ro",
-                            "—" if result["ty_le_phan_tram"] is None else f"{result['diem_dat']}/{result['diem_toi_da']}",
-                        )
-                        c3.metric(
-                            "Tỷ lệ",
-                            "—" if result["ty_le_phan_tram"] is None else f"{result['ty_le_phan_tram']}%",
-                        )
-                        c4.metric("Số tiêu chí U / NA", f"{result['so_u']} U · {result['so_na']} NA")
-
-                        st.write(f"**Mức cảnh báo:** {result['xep_muc']}")
-                        st.write(f"**Lý do phân loại:** {result['ly_do_phan_loai']}")
-
-                        st.markdown("### Chi tiết 10 tiêu chí")
-                        st.dataframe(result["bang_tieu_chi"], hide_index=True)
-
-                        st.markdown("### Bước 3 — Căn cứ pháp lý / chuẩn mực liên quan")
-                        if result["can_cu"]:
-                            for ref in result["can_cu"]:
-                                st.markdown(f"- **{ref['ten']}**: {ref['pham_vi']} *({ref['trang_thai']})*")
+                        if not ai_data.get("doc_duoc_link", True):
+                            reason = ai_data.get("ghi_chu_doc_link") or "Trang web không truy cập được (có thể bị chặn hoặc yêu cầu đăng nhập)."
+                            st.error(f"Chưa đọc được nội dung bài báo: {reason}")
+                            st.info("Gợi ý: Bạn hãy mở bài báo, copy đoạn tuyên bố carbon của doanh nghiệp và dán trực tiếp vào ô nhập phía trên.")
                         else:
-                            st.write("Chưa có căn cứ phù hợp trong danh mục tạm thời — cần nhóm Pháp lý bổ sung toàn văn.")
-
-                        if result["can_kiem_chung_them"]:
-                            st.markdown("### Thông tin cần kiểm chứng thêm")
-                            for item in result["can_kiem_chung_them"]:
-                                st.markdown(f"- {item}")
-
-                        st.warning(
-                            "Đây là kết quả **cảnh báo sơ bộ** của Bản Alpha (dòng 9), không phải kết luận pháp lý. "
-                            "Nhóm Pháp lý Việt Nam cần đối chiếu tay 100% trích dẫn (dòng 14) và chốt công thức/ngưỡng điểm chính thức (dòng 10)."
-                        )
-                        with st.expander("Xem JSON thô (dùng lưu nhật ký thử nghiệm dòng 11 & 13)"):
-                            st.json(result)
+                            extracted_claim = str(ai_data.get("tuyen_bo_trich_xuat", "")).strip()
+                            article_ctx = str(ai_data.get("ngu_canh_bai_bao", "")).strip()
+                            combined = f"{extracted_claim} {article_ctx}".strip()
+                            prefilter = python_prefilter(combined if combined else extracted_claim)
+                            with st.expander("Xem tín hiệu Python bóc tách từ nội dung bài báo", expanded=False):
+                                st.json(prefilter.get("tin_hieu", {}))
+                            result = apply_rules_and_score(ai_data, prefilter.get("tin_hieu", {}))
+                            render_result(result, url_notes=url_notes, extracted_claim=extracted_claim, article_ctx=article_ctx)
                 except Exception as e:
-                    err_msg = str(e)
-                    st.error(f"Gọi API chưa thành công: {err_msg}")
-                    err_lower = err_msg.lower()
-                    if "401" in err_lower or "403" in err_lower or "api_key_invalid" in err_lower or "api key" in err_lower:
-                        st.info("Gợi ý: Kiểm tra lại khoá `GEMINI_API_KEY` trong Secrets (đúng khoá mới còn hiệu lực, không dư dấu cách) rồi **Reboot app**.")
-                    elif "404" in err_lower or "not found" in err_lower:
-                        st.info(f"Gợi ý: Mã model `{model_name}` có thể chưa đúng với tài khoản hiện tại.")
-                    elif "429" in err_lower or "quota" in err_lower or "rate" in err_lower:
-                        st.info("Gợi ý: Có thể đã chạm hạn mức lượt gọi API. Chờ khoảng 1 phút rồi thử lại.")
+                    show_api_error(str(e), model_name)
+    else:
+        st.caption("Chế độ tự nhận diện: **Kiểm tra trực tiếp câu tuyên bố**")
+        prefilter = python_prefilter(raw_input)
+        if not prefilter["hop_le"]:
+            st.warning(prefilter["ly_do_chan"])
+        else:
+            st.markdown("### Bước 1 — Kết quả lọc trước bằng Python")
+            with st.expander("Xem tín hiệu Python bóc tách được", expanded=False):
+                st.json(prefilter["tin_hieu"])
+
+            if prefilter["can_chan_na"] and not force_ai:
+                st.info(
+                    f"**Phân loại nhanh: NA** — {prefilter['ly_do_chan_na']} "
+                    "Hệ thống dừng tại bước Python để tiết kiệm lượt gọi AI. "
+                    "Nếu vẫn muốn AI kiểm tra sâu, tích ô phía trên nút **Kiểm tra**."
+                )
+            elif genai is None:
+                st.error("Thiếu thư viện `google-genai`. Kiểm tra lại file `requirements.txt`.")
+            elif not key_ready:
+                st.error(
+                    f"Chưa sẵn sàng gọi API: {key_status_msg} "
+                    "Vào **Manage app → ⋮ → Settings → Secrets**, dán khoá thật vào dòng `GEMINI_API_KEY` rồi bấm **Save changes** và **Reboot app**."
+                )
+            else:
+                with st.spinner("Đang gọi AI chấm 10 tiêu chí và đối chiếu căn cứ..."):
+                    try:
+                        raw_text, _ = call_gemini_alpha(
+                            api_key=api_key,
+                            model_name=model_name,
+                            prompt=build_text_prompt(raw_input.strip(), prefilter["tin_hieu"]),
+                            use_url_context=False,
+                        )
+                        if not raw_text:
+                            st.warning("AI đã phản hồi nhưng không có nội dung văn bản. Bạn thử bấm lại.")
+                        else:
+                            ai_data = parse_llm_json(raw_text)
+                            result = apply_rules_and_score(ai_data, prefilter["tin_hieu"])
+                            render_result(result)
+                    except Exception as e:
+                        show_api_error(str(e), model_name)
